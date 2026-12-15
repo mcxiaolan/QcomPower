@@ -1,0 +1,50 @@
+name: ShengKeys ARM64 test build
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: QcomPower commit to test
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SharkyWoA/SM8550Kit
+          ref: d95b158360c09d3e3f649d063fede44fe159d561
+          path: kit
+          persist-credentials: false
+      - name: Test physical button behavior
+        run: |
+          git rev-parse HEAD
+          cc -Wall -Wextra -Werror tests/test_sheng_key_chords.c -o "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test"
+      - name: Build and test-sign ARM64 driver with an ephemeral certificate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osslsigncode lld llvm clang
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 365 -sha256 \
+            -subj "/CN=ShengKeys test $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)" \
+            -addext basicConstraints=CA:FALSE -addext keyUsage=digitalSignature -addext extendedKeyUsage=codeSigning \
+            -keyout winsheng_test.key -out winsheng_test.pem
+          openssl x509 -in winsheng_test.pem -outform DER -out winsheng_test.cer
+          cd "$GITHUB_WORKSPACE"
+          python3 kit/tools/win_arm64_build.py --name ShengKeys --src src/ShengKeys.c \
+            --import-lib hidclass.sys:HidRegisterMinidriver --cert-dir "$RUNNER_TEMP" \
+            --inf ShengKeys.inf --out-dir build
+          test -s build/pkg/ShengKeys.cat
+          osslsigncode verify -CAfile "$RUNNER_TEMP/winsheng_test.pem" -in build/pkg/ShengKeys.sys
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShengKeys-arm64-test
+          path: build/pkg/
+          if-no-files-found: error
