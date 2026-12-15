@@ -334,9 +334,14 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
         uint32_t tapped = ((lpon & BIT_POWER) ? MASK_POWER : 0U) |
                           ((lpon & BIT_RESIN_VOLDN) ? MASK_VOL_DOWN : 0U) |
                           ((lgpio & BIT_GPIO_VOLUP) ? MASK_VOL_UP : 0U);
-        if (tapped & ~cur) {
-            keys_change(ext, cur | tapped, enabled);
-            keys_change(ext, cur, enabled);
+        /* A zero PON status latches both Power and Down as a fallback.
+         * Never infer a chord from coalesced interrupts alone. */
+        uint32_t tap_mask = (tapped & (tapped - 1U)) ? 0U : enabled;
+        for (uint32_t bit = MASK_POWER; bit; bit >>= 1U) {
+            if (bit & tapped & ~cur) {
+                keys_change(ext, cur | bit, tap_mask);
+                keys_change(ext, cur, tap_mask);
+            }
         }
     }
 
