@@ -25,6 +25,7 @@
 #include "win_hid_irq.h"
 #include "sm8550_mmio.h"
 #include "win_file_log.h"
+#include "ShengKeyChords.h"
 
 #define KEYS_VENDOR_ID      0x2717U /* Xiaomi */
 #define KEYS_PRODUCT_ID     0x5850U /* Sheng Keys */
@@ -62,10 +63,6 @@
 #define PDC_IRQ_CFG         0x0110U
 #define PDC_ENABLE_BANK     0x0010U
 
-#define MASK_VOL_UP         (1U << 0)
-#define MASK_VOL_DOWN       (1U << 1)
-#define MASK_POWER          (1U << 2)
-
 static const uint8_t g_KeysReportDesc[] = {
     /* Collection 1: Consumer Control (Volume Up / Down) */
     0x05, 0x0C,       /* Usage Page (Consumer) */
@@ -100,7 +97,14 @@ static const uint8_t g_KeysReportDesc[] = {
     0x75, 0x05,       /*   Report Size (5) */
     0x95, 0x01,       /*   Report Count (1) */
     0x81, 0x03,       /*   Input (Const) */
-    0xC0              /* End Collection */
+    0xC0,             /* End Collection */
+
+    /* Vendor-defined Power + Volume events and listener mask. */
+    0x06, 0x58, 0xFF, 0x09, 0x01, 0xA1, 0x01,
+    0x85, CHORD_REPORT, 0x15, 0x00, 0x25, 0x03, 0x75, 0x08, 0x95, 0x01,
+    0x09, 0x02, 0x81, 0x02, /* Input: 1 Up, 2 Down */
+    0x09, 0x03, 0xB1, 0x02, /* Feature: enabled mask */
+    0xC0
 };
 
 static const HID_DESCRIPTOR g_KeysHidDesc = {
@@ -121,6 +125,8 @@ typedef struct _KEYS_EXT {
     int            pon_apid;
     int            gpio_apid;
     uint32_t       last_mask;
+    CHORD_STATE    chords;
+    uint64_t       chord_lease;
     uint32_t       spurious;
     uint32_t       irq_count;
     PKINTERRUPT    irq_obj;
@@ -272,7 +278,23 @@ static void keys_rearm_all(KEYS_EXT *ext, const char *reason) {
     }
     keys_rearm_pdc(ext);
     ext->last_mask = read_pressed_mask(ext);
+    ext->chords = (CHORD_STATE){0};
     ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", reason);
+}
+
+static uint64_t keys_now_ms(void) {
+    LARGE_INTEGER freq;
+    LARGE_INTEGER ticks = KeQueryPerformanceCounter(&freq);
+    return (uint64_t)ticks.QuadPart * 1000ULL / (uint64_t)freq.QuadPart;
+}
+
+static void keys_change(KEYS_EXT *ext, uint32_t cur, uint32_t enabled) {
+    KEY_EVENTS e = keys_transition(&ext->chords, ext->last_mask, cur, enabled);
+    ext->last_mask = cur;
+    if (e.volume_changed) emit_report(ext, 1U, (uint8_t)e.volume);
+    if (e.power_down) emit_report(ext, 2U, 1U);
+    if (e.power_up) emit_report(ext, 2U, 0U);
+    if (e.chord) emit_report(ext, CHORD_REPORT, (uint8_t)e.chord);
 }
 
 static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
@@ -302,28 +324,19 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     }
 
     uint32_t cur = read_pressed_mask(ext);
-    uint32_t prev = ext->last_mask;
-    if (cur != prev) {
-        ext->last_mask = cur;
-        if ((cur & (MASK_VOL_UP | MASK_VOL_DOWN)) != (prev & (MASK_VOL_UP | MASK_VOL_DOWN))) {
-            emit_report(ext, 1U, (uint8_t)(cur & 3U));
-        }
-        if ((cur & MASK_POWER) != (prev & MASK_POWER)) {
-            emit_report(ext, 2U, (uint8_t)((cur & MASK_POWER) ? 1U : 0U));
-        }
+    uint64_t lease = __atomic_load_n(&ext->chord_lease, __ATOMIC_ACQUIRE);
+    uint32_t enabled = __atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) ? 0U :
+                       chord_mask(lease, keys_now_ms());
+    if (cur != ext->last_mask) {
+        keys_change(ext, cur, enabled);
     } else {
-        /* Synthesize clean press+release for brief taps that already released before WorkItem ran */
-        if ((lpon & BIT_POWER) && !(cur & MASK_POWER)) {
-            emit_report(ext, 2U, 1U);
-            emit_report(ext, 2U, 0U);
-        }
-        if ((lpon & BIT_RESIN_VOLDN) && !(cur & MASK_VOL_DOWN)) {
-            emit_report(ext, 1U, (uint8_t)((cur & 3U) | MASK_VOL_DOWN));
-            emit_report(ext, 1U, (uint8_t)(cur & 3U));
-        }
-        if ((lgpio & BIT_GPIO_VOLUP) && !(cur & MASK_VOL_UP)) {
-            emit_report(ext, 1U, (uint8_t)((cur & 3U) | MASK_VOL_UP));
-            emit_report(ext, 1U, (uint8_t)(cur & 3U));
+        /* Brief taps can be released before the work item is scheduled. */
+        uint32_t tapped = ((lpon & BIT_POWER) ? MASK_POWER : 0U) |
+                          ((lpon & BIT_RESIN_VOLDN) ? MASK_VOL_DOWN : 0U) |
+                          ((lgpio & BIT_GPIO_VOLUP) ? MASK_VOL_UP : 0U);
+        if (tapped & ~cur) {
+            keys_change(ext, cur | tapped, enabled);
+            keys_change(ext, cur, enabled);
         }
     }
 
@@ -513,7 +526,9 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     keys_rearm_pdc(ext);
 
     ext->last_mask = read_pressed_mask(ext);
+    ext->chords = (CHORD_STATE){0};
     KeInitializeSpinLock(&ext->pending_lock);
+    __atomic_store_n(&ext->chord_lease, 0ULL, __ATOMIC_RELEASE);
     ext->pending_head = 0;
     ext->pending_tail = 0;
     ExInitializeRundownProtection(&ext->rundown);
@@ -553,7 +568,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->wd_thread, NULL);
         ZwClose(th);
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.0.0: OK PDC SPI 481 + Hall Lid + D0/4s SPMI self-heal\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.3.0.0: OK PDC SPI 481 + Hall Lid + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
@@ -621,6 +636,27 @@ static NTSTATUS KeysInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             info = sizeof(*a);
         }
         break;
+    case IOCTL_HID_SET_FEATURE:
+    case IOCTL_HID_GET_FEATURE: {
+        HID_XFER_PACKET *packet = (HID_XFER_PACKET *)buf;
+        if (!packet || packet->reportId != CHORD_REPORT || !packet->reportBuffer ||
+            packet->reportBufferLen < 2U) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        uint64_t now = keys_now_ms();
+        if (code == IOCTL_HID_SET_FEATURE) {
+            uint8_t mask = packet->reportBuffer[1];
+            if (mask > MASK_VOLUME) { st = STATUS_INVALID_PARAMETER; break; }
+            __atomic_store_n(&ext->chord_lease, (now << 2) | mask, __ATOMIC_RELEASE);
+        } else {
+            packet->reportBuffer[0] = CHORD_REPORT;
+            packet->reportBuffer[1] = (uint8_t)chord_mask(
+                __atomic_load_n(&ext->chord_lease, __ATOMIC_ACQUIRE), now);
+        }
+        info = 2U;
+        break;
+    }
     case IOCTL_HID_READ_REPORT: {
         uint8_t pkt[2];
         BOOLEAN has = FALSE;
